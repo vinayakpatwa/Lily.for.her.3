@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Golden Sunflower Point-Lines</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+// Core mathematical constants and WebGL context setup
+const TAU = Math.PI * 2;
+const GOLDEN_ANGLE = 2.399963229728653; // 137.507764 degrees in radians
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+// Deterministic seeded PRNG (LCG) for reproducible botanical structure
+let _s = 20261205;
+function rand() {
+  _s = (_s * 1664525 + 1013904223) >>> 0;
+  return _s / 4294967296;
+}
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+const smooth = (a, b, x) => {
+  x = clamp((x - a) / (b - a));
+  return x * x * (3 - 2 * x);
+};
+const mix3 = (a, b, t) => [
+  a[0] + (b[0] - a[0]) * t,
+  a[1] + (b[1] - a[1]) * t,
+  a[2] + (b[2] - a[2]) * t
+];
+const norm = v => {
+  const l = Math.hypot(...v) || 1;
+  return v.map(x => x / l);
+};
+const cross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0]
+];
+
+// Warm sunlit directional light for radiant botanical shading
+const LIGHT = norm([-0.34, 0.56, 0.76]);
+
+// Geometry buffers: PTS (point cloud), HAIR (trichome filaments), CONN (gossamer depth lines)
+const PTS = [], HAIR = [], CONN = [];
+const surfSamples = [];
+
+/**
+ * Packs a single vertex (11 floats) into the target geometry array.
+ * Layout: aPos(3), aCol(3), aVec(3), aSF(2: seed, tip/flag)
+ */
+function put(arr, p, c, v, seed, flag) {
+  arr.push(
+    p[0], p[1], p[2],
+    c[0], c[1], c[2],
+    v[0], v[1], v[2],
+    seed, flag
+  );
+}
+
+/**
+ * Creates an orthonormal local coordinate frame aligned along a botanical axis.
+ */
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z);
+  if (Math.hypot(...X) < 1e-3) X = [1, 0, 0];
+  X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [
+      center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2],
+      center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2],
+      center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]
+    ],
+    dir: p => [
+      X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2],
+      X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2],
+      X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]
+    ]
+  };
+}
+
+/**
+ * Generates a parametric 3D surface for sunflower ray petals, involucral bracts,
+ * and heart-shaped serrated leaves.
+ */
+function petalSurface(o) {
+  const N = 120;
+  const R = new Float32Array(N + 1);
+  const Zt = new Float32Array(N + 1);
+  const PH = new Float32Array(N + 1);
+  let r = o.r0 !== undefined ? o.r0 : 0.02 * o.L;
+  let z = o.z0 !== undefined ? o.z0 : 0;
+
+  for (let i = 0; i <= N; i++) {
+    const u = i / N;
+    const ph = o.phi0 + o.a1 * u + o.a2 * u * u * u;
+    R[i] = r;
+    Zt[i] = z;
+    PH[i] = ph;
+    r += Math.sin(ph) * o.L / N;
+    z += Math.cos(ph) * o.L / N;
+  }
+
+  const ca = Math.cos(o.az), sa = Math.sin(o.az);
+  const shape = o.shape || 'ray';
+
+  // Width profile tailored to botanical element type
+  const width = u => {
+    const uc = clamp(u);
+    if (shape === 'leaf') {
+      // Broad cordate (heart-shaped) sunflower leaf profile with pointed apex
+      const baseFlare = Math.pow(Math.sin(Math.PI * Math.pow(uc, 0.52)), 0.72);
+      const lobe = 1.0 + 0.28 * Math.exp(-Math.pow((uc - 0.16) / 0.14, 2));
+      return o.W * baseFlare * lobe;
+    }
+    if (shape === 'bract') {
+      // Wide overlapping sepal bract tapering sharply to an acuminate tip
+      return o.W * Math.pow(Math.sin(Math.PI * Math.pow(uc, 0.62)), 0.85);
+    }
+    // Lanceolate sunflower ray petal: slender base, full mid-blade, crisp pointed apex
+    return o.W * Math.pow(Math.sin(Math.PI * Math.pow(uc, 0.68)), 0.78);
+  };
+
+  function pos(u, v) {
+    const uc = clamp(u);
+    const f = uc * N;
+    const i = Math.min(N - 1, f | 0);
+    const t = f - i;
+    const rr = R[i] + (R[i + 1] - R[i]) * t;
+    const zz = Zt[i] + (Zt[i + 1] - Zt[i]) * t;
+    const ph = PH[i] + (PH[i + 1] - PH[i]) * t;
+
+    let w = width(uc);
+    // Serrated toothed margin on sunflower leaves
+    if (shape === 'leaf' && uc > 0.08 && uc < 0.94) {
+      w *= 1.0 + 0.065 * Math.pow(Math.abs(Math.sin(uc * 38.0)), 1.6);
+    }
+
+    const nr = -Math.cos(ph), nz = Math.sin(ph);
+    const tw = o.tw * uc, ct = Math.cos(tw), st = Math.sin(tw);
+
+    // Longitudinal central crease / rib channels + gentle organic edge undulation
+    const ribCrease = shape === 'leaf'
+      ? -0.09 * Math.exp(-(v * v) / 0.015) - 0.03 * Math.cos(v * 18.0 - uc * 8.0) * (1 - Math.abs(v))
+      : -0.065 * Math.exp(-(v * v) / 0.035) - 0.045 * Math.exp(-Math.pow((Math.abs(v) - 0.42) / 0.14, 2));
+
+    const off = w * (
+      -o.k * v * v +
+      o.ruf * Math.sin(uc * o.fr + o.ph + v * 1.3) * v * v * smooth(0.18, 0.65, uc) +
+      o.ruf * 0.4 * Math.sin(uc * o.fr * 2.1 + o.ph * 2.0 - v * 2.0) * Math.abs(v) * v * v * uc +
+      ribCrease
+    );
+
+    const sv = v * w;
+    const sideAmt = sv * ct - off * st;
+    const nAmt = sv * st + off * ct;
+    const rad = rr + nr * nAmt;
+    const zloc = zz + nz * nAmt;
+    const tang = sideAmt + o.bend * uc * uc * o.L;
+
+    return [ca * rad - sa * tang, sa * rad + ca * tang, zloc];
+  }
+
+  function inner(u) {
+    const i = Math.round(clamp(u) * N);
+    const ph = PH[i];
+    return [-Math.cos(ph) * ca, -Math.cos(ph) * sa, Math.sin(ph)];
+  }
+
+  return { pos, width, inner };
+}
+
+// RADIANT GOLDEN SUNFLOWER COLOR PALETTE
+const C = {
+  sienna:      [0.78, 0.28, 0.04], // Warm burnt-orange / sienna petal base
+  saffron:     [0.98, 0.58, 0.05], // Rich saffron-amber lower-mid petal
+  gold:        [1.00, 0.80, 0.08], // Luminous pure sunflower gold
+  canary:      [1.00, 0.91, 0.22], // Bright sunlit canary yellow
+  lemonCream:  [1.00, 0.97, 0.56], // Sunlit lemon-cream petal tips
+  oliveGold:   [0.72, 0.62, 0.14], // Warm olive-gold petal underside
+  wiltAmber:   [0.86, 0.48, 0.07], // Maturing amber-ochre petal
+  wiltOchre:   [0.64, 0.32, 0.06], // Deep toasted ochre curl
+  espresso:    [0.14, 0.07, 0.03], // Dark chocolate-espresso disc core
+  mahogany:    [0.34, 0.14, 0.05], // Rich mahogany seed-disc midtone
+  floretGold:  [0.98, 0.68, 0.10], // Golden-amber disc florets & pollen ring
+  bractDark:   [0.10, 0.28, 0.08], // Deep emerald involucral bract base
+  bractLight:  [0.34, 0.58, 0.16], // Chartreuse-emerald bract tip
+  leafDark:    [0.07, 0.23, 0.07], // Deep forest-emerald leaf blade
+  leafMid:     [0.18, 0.42, 0.12], // Sunlit forest-green leaf tone
+  leafVein:    [0.44, 0.66, 0.22]  // Luminous chartreuse leaf midrib & veins
+};
+
+/**
+ * Populates point cloud vertices and trichome filaments across a petal, bract, or leaf.
+ */
+function addPetal(fr, o, mode, nPts, nHair) {
+  const S = petalSurface(o);
+
+  for (let i = 0; i < nPts; i++) {
+    const u = Math.pow(rand(), 0.85);
+    const v = rnd(-1, 1);
+    const av = Math.abs(v);
+    const P = S.pos(u, v);
+    const e = 0.004;
+    const Pu = S.pos(u + e, v);
+    const Pv = S.pos(u, v + e);
+
+    let nl = norm(cross(
+      [Pu[0] - P[0], Pu[1] - P[1], Pu[2] - P[2]],
+      [Pv[0] - P[0], Pv[1] - P[1], Pv[2] - P[2]]
+    ));
+    const ni = S.inner(u);
+    if (nl[0] * ni[0] + nl[1] * ni[1] + nl[2] * ni[2] < 0) {
+      nl = nl.map(x => -x);
+    }
+
+    let n = fr.dir(nl);
+    const W = fr.pt(P);
+    const front = n[2] > 0;
+    if (!front) n = n.map(x => -x);
+
+    let c;
+    if (mode === 'leaf') {
+      // Heart-shaped sunflower leaf with bright central midrib & branching lateral veins
+      c = mix3(C.leafDark, C.leafMid, 0.25 + 0.55 * rand() * smooth(0.05, 0.85, u));
+      const lateralVein = Math.abs(Math.sin((u * 8.5 - av * 4.2) * Math.PI));
+      const isMidrib = av < 0.055 * (1 - 0.5 * u);
+      const isLateral = lateralVein > 0.965 && u > 0.10 && u < 0.88 && av < 0.88;
+      if (isMidrib || isLateral) {
+        c = mix3(c, C.leafVein, isMidrib ? 0.78 : 0.55);
+      }
+      // Subtle sun-kissed edge highlight
+      c = mix3(c, C.leafVein, smooth(0.88, 1.0, av) * 0.35);
+    } else if (mode === 'bract') {
+      // Pointed green involucral sepal bract
+      c = mix3(C.bractDark, C.bractLight, smooth(0.15, 0.85, u) * 0.75 + 0.2 * rand());
+      if (av < 0.07) c = mix3(c, C.bractLight, 0.45);
+      c = mix3(c, [0.68, 0.76, 0.22], smooth(0.84, 1.0, u) * 0.45);
+    } else if (mode === 'wilt') {
+      // Mature drooping sunflower petals: rich amber-ochre & toasted sienna
+      c = mix3(C.wiltOchre, C.wiltAmber, smooth(0.12, 0.65, u));
+      c = mix3(c, C.gold, smooth(0.55, 0.95, u) * 0.55 * (1 - 0.4 * av));
+      const rib = 0.5 + 0.5 * Math.cos(v * 20.0);
+      c = mix3(c, C.sienna, rib * 0.25);
+    } else if (front) {
+      // Radiant sunflower ray petal: sienna base -> saffron -> luminous gold -> canary -> lemon-cream tip
+      c = mix3(C.sienna, C.saffron, smooth(0.02, 0.26, u));
+      c = mix3(c, C.gold, smooth(0.20, 0.54, u));
+      c = mix3(c, C.canary, smooth(0.50, 0.84, u));
+      c = mix3(c, C.lemonCream, smooth(0.80, 1.0, u) * 0.72);
+
+      // Subtle longitudinal petal vein ridges
+      const vein = 0.5 + 0.5 * Math.cos(v * 22.0);
+      c = mix3(c, C.saffron, (1 - smooth(0.25, 0.90, u)) * vein * 0.24);
+      // Warm rim shimmer
+      c = mix3(c, C.lemonCream, smooth(0.86, 1.0, av) * 0.35);
+    } else {
+      // Olive-gold underside with subtle longitudinal rib shading
+      c = mix3(C.oliveGold, C.gold, smooth(0.35, 0.95, u) * 0.60);
+      c = mix3(c, C.bractLight, (1 - smooth(0.0, 0.35, u)) * 0.45);
+    }
+
+    // Directional diffuse lighting + warm golden shimmer
+    const diff = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+    let sh = (0.42 + 0.78 * diff) * (0.62 + 0.38 * smooth(0, 0.24, u)) * (0.86 + 0.28 * rand());
+    if (rand() < 0.045) sh *= 1.50;
+
+    c = [Math.min(1, c[0] * sh), Math.min(1, c[1] * sh), Math.min(1, c[2] * sh)];
+    put(PTS, W, c, [0, 0, 0], rand(), 0);
+    if (i % 15 === 0) surfSamples.push(W);
+  }
+
+  // Fine translucent golden-white trichome hairs along petal/leaf/bract margins
+  for (let i = 0; i < nHair; i++) {
+    const u = 0.05 + 0.95 * Math.pow(rand(), 0.82);
+    const v = rand() < 0.5 ? -1 : 1;
+    const P = S.pos(u, v);
+    const Q = S.pos(Math.min(1.02, u + 0.03 * rnd(-1, 2)), v * 1.28);
+
+    let d = norm([Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]]);
+    d = norm([d[0] + rnd(-0.45, 0.45), d[1] + rnd(-0.45, 0.45), d[2] + rnd(-0.45, 0.45)]);
+    const len = o.L * rnd(0.022, 0.068) * (rand() < 0.09 ? 2.0 : 1) * (mode === 'leaf' ? 0.60 : 1);
+
+    const W = fr.pt(P);
+    const V = fr.dir(d).map(x => x * len);
+    const base = mode === 'leaf' || mode === 'bract'
+      ? [0.46, 0.66, 0.28]
+      : mode === 'wilt'
+        ? [0.92, 0.62, 0.16]
+        : [1.00, 0.82, 0.24];
+    const tip = mode === 'leaf' || mode === 'bract'
+      ? [0.78, 0.88, 0.58]
+      : [1.00, 0.96, 0.72];
+    const seed = rand();
+
+    put(HAIR, W, base, V, seed, 0);
+    put(HAIR, W, tip, V, seed, 1);
+  }
+}
+
+/**
+ * Generates the phyllotaxis (137.508 deg golden-angle spiral) central seed disc (capitulum)
+ * studded with chocolate-espresso seeds, mahogany ridges, golden-amber florets, and pollen dust.
+ */
+function addSunflowerDisc(fr, discR, isMature = false) {
+  const numFlorets = isMature ? 620 : 540;
+  const domeH = discR * (isMature ? 0.34 : 0.22);
+
+  // 1. Continuous velvety dark espresso-mahogany receptacle bed with spiral texture
+  const bedPts = isMature ? 6800 : 6200;
+  for (let i = 0; i < bedPts; i++) {
+    const t = rand();
+    const rNorm = Math.sqrt(t);
+    const r = discR * rNorm;
+    const th = rnd(0, TAU);
+
+    // Gentle convex dome in mature seed heads, subtly concave-to-convex torus in fresh blooms
+    const dome = isMature
+      ? domeH * (1.0 - 0.82 * rNorm * rNorm)
+      : domeH * (0.35 + 0.65 * Math.sin(rNorm * Math.PI * 0.85));
+
+    // Fibonacci spiral interference pattern matching 21/34/55 parastichy seed rows
+    const spiralWave = Math.sin(21 * th + rNorm * 28.0) * Math.sin(34 * th - rNorm * 28.0);
+    const z = dome + 0.018 * discR * spiralWave;
+    const p = [r * Math.cos(th), r * Math.sin(th), z];
+
+    let n = fr.dir(norm([rNorm * Math.cos(th) * 0.45, rNorm * Math.sin(th) * 0.45, 1.0]));
+    if (n[2] < 0) n = n.map(x => -x);
+
+    let c = mix3(C.espresso, C.mahogany, 0.35 + 0.55 * Math.max(0, spiralWave));
+    // Warm golden-amber pollen ring toward outer disc florets
+    const outerRing = smooth(0.62, 0.96, rNorm);
+    c = mix3(c, C.floretGold, outerRing * (isMature ? 0.35 : 0.72));
+
+    const diff = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+    const sh = (0.45 + 0.75 * diff) * rnd(0.82, 1.18);
+    put(PTS, fr.pt(p), c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    if (i % 18 === 0) surfSamples.push(fr.pt(p));
+  }
+
+  // 2. Individual phyllotaxis spiral florets / plump striped seeds at golden-angle intervals
+  for (let idx = 0; idx < numFlorets; idx++) {
+    const f = (idx + 0.5) / numFlorets;
+    const rNorm = Math.sqrt(f);
+    const r = discR * 0.97 * rNorm;
+    const th = idx * GOLDEN_ANGLE;
+
+    const dome = isMature
+      ? domeH * (1.0 - 0.82 * rNorm * rNorm)
+      : domeH * (0.35 + 0.65 * Math.sin(rNorm * Math.PI * 0.85));
+
+    const cx = r * Math.cos(th);
+    const cy = r * Math.sin(th);
+    const floretH = discR * (isMature ? 0.055 : 0.048 + 0.035 * smooth(0.55, 0.95, rNorm));
+    const floretR = discR * (0.022 + 0.012 * rNorm);
+
+    // Anther crown / seed cluster points
+    const ptsPerFloret = 14;
+    for (let k = 0; k < ptsPerFloret; k++) {
+      const hFrac = rand();
+      const ang = rnd(0, TAU);
+      const rad = floretR * (1.0 - 0.45 * hFrac) * Math.sqrt(rand());
+      const px = cx + rad * Math.cos(ang);
+      const py = cy + rad * Math.sin(ang);
+      const pz = dome + hFrac * floretH;
+
+      let c;
+      if (isMature) {
+        // Plump dark espresso seeds with subtle warm bronze-ochre highlights
+        c = mix3(C.espresso, [0.46, 0.24, 0.08], hFrac * 0.75 + 0.2 * rand());
+      } else if (rNorm > 0.66) {
+        // Active outer ring of bright golden-amber disc florets shedding pollen
+        c = mix3(C.saffron, C.canary, hFrac * 0.85 + 0.15 * rand());
+      } else if (rNorm > 0.42) {
+        // Mid-disc warm amber & mahogany florets
+        c = mix3(C.mahogany, C.floretGold, hFrac * 0.80);
+      } else {
+        // Tight central dark espresso-mahogany buds with tiny amber tips
+        c = mix3(C.espresso, C.sienna, hFrac * 0.65);
+      }
+
+      const sh = rnd(0.85, 1.32);
+      put(PTS, fr.pt([px, py, pz]), c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    }
+
+    // Fine golden pollen filaments rising from active outer disc florets
+    if (!isMature && rNorm > 0.68 && idx % 3 === 0) {
+      const pBase = fr.pt([cx, cy, dome + floretH * 0.85]);
+      const d = fr.dir(norm([
+        Math.cos(th) * 0.35 + rnd(-0.25, 0.25),
+        Math.sin(th) * 0.35 + rnd(-0.25, 0.25),
+        1.0
+      ])).map(x => x * discR * rnd(0.05, 0.11));
+      const seed = rand();
+      put(HAIR, pBase, [0.98, 0.62, 0.08], d, seed, 0);
+      put(HAIR, pBase, [1.00, 0.95, 0.45], d, seed, 1);
+    }
+  }
+}
+
+/**
+ * Generates drifting luminous golden pollen motes floating around a sunflower bloom.
+ */
+function addPollenHalo(center, radius, count = 260) {
+  for (let i = 0; i < count; i++) {
+    const th = rnd(0, TAU);
+    const phi = Math.acos(rnd(-1, 1));
+    const r = radius * rnd(0.45, 1.35);
+    const p = [
+      center[0] + r * Math.sin(phi) * Math.cos(th),
+      center[1] + r * Math.sin(phi) * Math.sin(th),
+      center[2] + r * Math.cos(phi) * 0.75
+    ];
+    const c = mix3(C.gold, C.lemonCream, rand());
+    const sh = rnd(0.75, 1.35);
+    put(PTS, p, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+  }
+}
+
+/**
+ * Configures ray petal geometry parameters by tier (0 = outer ring, 2 = inner ring).
+ */
+function sunflowerPetalOpts(petalL, discR, az, tier, droop = false) {
+  if (droop) {
+    return {
+      shape: 'ray',
+      r0: discR * 0.90,
+      z0: discR * 0.04,
+      L: petalL * rnd(0.84, 1.04),
+      W: petalL * rnd(0.18, 0.23),
+      az,
+      phi0: rnd(1.55, 1.95), // Drooping backward/downward around swollen seed head
+      a1: rnd(0.45, 0.85),
+      a2: rnd(0.35, 0.95),
+      tw: rnd(-0.75, 0.75),
+      bend: rnd(-0.18, 0.18),
+      k: rnd(0.24, 0.38),
+      ruf: rnd(0.14, 0.24),
+      fr: rnd(12, 18),
+      ph: rnd(0, TAU)
+    };
+  }
+
+  // Tier 0: long outer sunburst rays; Tier 1: slightly shorter overlapping middle rays;
+  // Tier 2: shorter inner framing rays tilted slightly forward
+  const lenScale = [1.04, 0.92, 0.76][tier];
+  const widScale = [0.22, 0.24, 0.21][tier];
+  const phi0Base = [1.34, 1.22, 1.06][tier]; // ~60-77 deg from central axis (open sunburst)
+  const zOffset  = [0.00, 0.025, 0.05][tier] * discR;
+
+  return {
+    shape: 'ray',
+    r0: discR * (0.94 - tier * 0.04),
+    z0: zOffset,
+    L: petalL * lenScale * rnd(0.92, 1.08),
+    W: petalL * widScale * rnd(0.92, 1.08),
+    az,
+    phi0: phi0Base + rnd(-0.07, 0.07),
+    a1: rnd(0.18, 0.36),
+    a2: rnd(-0.15, 0.25),
+    tw: rnd(-0.32, 0.32),
+    bend: rnd(-0.08, 0.08),
+    k: rnd(0.14, 0.26),
+    ruf: rnd(0.08, 0.16),
+    fr: rnd(10, 16),
+    ph: rnd(0, TAU)
+  };
+}
+
+/**
+ * Assembles a complete multi-layered sunflower bloom:
+ * - Phyllotaxis golden-angle seed disc
+ * - 3 staggered rings of 24-26 ray petals (74 petals per fresh bloom)
+ * - Ring of pointed green involucral bracts cupping the back
+ * - Drifting golden pollen halo
+ */
+function addSunflower(center, axis, size, opts = {}) {
+  const fr = frame(center, axis);
+  const droop = !!opts.wilt;
+  const discR = size * (droop ? 0.44 : 0.38);
+  const petalL = size * (droop ? 0.56 : 0.68);
+  const baseAz = rnd(0, TAU);
+
+  // Central phyllotaxis seed disc
+  addSunflowerDisc(fr, discR, droop);
+
+  if (droop) {
+    // 2 staggered rings of 22 curling amber-ochre petals
+    for (let tier = 0; tier < 2; tier++) {
+      const count = 22;
+      const offset = tier * (TAU / (count * 2));
+      for (let i = 0; i < count; i++) {
+        const az = baseAz + offset + (i * TAU) / count + rnd(-0.06, 0.06);
+        addPetal(fr, sunflowerPetalOpts(petalL, discR, az, tier, true), 'wilt', 580, 26);
+      }
+    }
+  } else {
+    // 3 staggered overlapping rings: 26 outer + 26 middle + 22 inner = 74 ray petals
+    const tiers = [
+      { count: 26, pts: 720, hair: 34, offset: 0 },
+      { count: 26, pts: 680, hair: 32, offset: TAU / 52 },
+      { count: 22, pts: 560, hair: 26, offset: TAU / 26 }
+    ];
+    tiers.forEach((t, idx) => {
+      for (let i = 0; i < t.count; i++) {
+        const az = baseAz + t.offset + (i * TAU) / t.count + rnd(-0.05, 0.05);
+        addPetal(fr, sunflowerPetalOpts(petalL, discR, az, idx, false), 'sunflower', t.pts, t.hair);
+      }
+    });
+    addPollenHalo(center, size * 1.15, 280);
+  }
+
+  // Ring of 16 pointed green involucral bracts cupping the back of the receptacle
+  const bractCount = 16;
+  for (let i = 0; i < bractCount; i++) {
+    const az = baseAz + (i * TAU) / bractCount + rnd(-0.08, 0.08);
+    addPetal(
+      fr,
+      {
+        shape: 'bract',
+        r0: discR * 0.78,
+        z0: -discR * 0.06,
+        L: petalL * rnd(0.52, 0.66),
+        W: petalL * rnd(0.24, 0.30),
+        az,
+        phi0: rnd(1.52, 1.72),
+        a1: rnd(0.15, 0.35),
+        a2: rnd(-0.10, 0.20),
+        tw: rnd(-0.25, 0.25),
+        bend: rnd(-0.08, 0.08),
+        k: 0.22,
+        ruf: 0.06,
+        fr: 8,
+        ph: rnd(0, TAU)
+      },
+      'bract',
+      460,
+      28
+    );
+  }
+}
+
+/**
+ * Generates a tightly furled sunflower bud wrapped in overlapping emerald-chartreuse
+ * pointed bracts with a vibrant peek of golden ray petal tips at the crown.
+ */
+function addSunflowerBud(center, axis, L) {
+  const fr = frame(center, axis);
+  const baseAz = rnd(0, TAU);
+
+  // Inner golden-saffron folded petal cone peeking from the top of the bud
+  for (let i = 0; i < 4200; i++) {
+    const s = Math.pow(rand(), 0.72);
+    const th = rnd(0, TAU);
+    const pleat = Math.cos(12 * th + s * 2.2);
+    const rad = 0.24 * L * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.65)), 0.78) * (1 + 0.08 * pleat);
+    const p = fr.pt([rad * Math.cos(th), rad * Math.sin(th), s * L * 1.04]);
+
+    let n = fr.dir(norm([Math.cos(th), Math.sin(th), 0.35 - s * 0.45]));
+    if (n[2] < 0) n = n.map(x => -x);
+
+    let c = mix3(C.saffron, C.gold, smooth(0.35, 0.85, s));
+    c = mix3(c, C.canary, smooth(0.75, 1.0, s) * 0.75);
+    if (pleat < -0.5) c = mix3(c, C.sienna, 0.45);
+
+    const sh = (0.42 + 0.78 * Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2])) * rnd(0.85, 1.18);
+    put(PTS, p, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    if (i % 16 === 0) surfSamples.push(p);
+  }
+
+  // Two overlapping whorls of pointed green bracts cradling the bud
+  for (let tier = 0; tier < 2; tier++) {
+    const count = 9;
+    const offset = tier * (TAU / 18);
+    for (let i = 0; i < count; i++) {
+      const az = baseAz + offset + (i * TAU) / count + rnd(-0.08, 0.08);
+      addPetal(
+        fr,
+        {
+          shape: 'bract',
+          r0: L * (0.08 + tier * 0.04),
+          z0: L * (0.04 + tier * 0.14),
+          L: L * (0.95 - tier * 0.12),
+          W: L * 0.28,
+          az,
+          phi0: 0.56 - tier * 0.12,
+          a1: -0.35,
+          a2: -0.22,
+          tw: rnd(-0.18, 0.18),
+          bend: rnd(-0.05, 0.05),
+          k: 0.36,
+          ruf: 0.05,
+          fr: 8,
+          ph: rnd(0, TAU)
+        },
+        'bract',
+        520,
+        34
+      );
+    }
+  }
+}
+
+/**
+ * Adds a broad, heart-shaped serrated sunflower leaf with a short petiole attachment.
+ */
+function addLeaf(origin, axis, az, L) {
+  const fr = frame(origin, axis);
+  addPetal(
+    fr,
+    {
+      shape: 'leaf',
+      r0: 0.05 * L,
+      z0: 0,
+      L,
+      W: L * 0.42, // Broad heart-shaped sunflower foliage
+      az,
+      phi0: rnd(0.85, 1.18),
+      a1: rnd(0.28, 0.58),
+      a2: rnd(0.12, 0.45),
+      tw: rnd(-0.42, 0.42),
+      bend: rnd(-0.10, 0.10),
+      k: 0.34,
+      ruf: 0.07,
+      fr: 10,
+      ph: rnd(0, TAU)
+    },
+    'leaf',
+    8200,
+    240
+  );
+}
+
+/**
+ * Generates a thick, sturdy, gently curving forest-emerald sunflower stem
+ * covered with fine translucent trichome hairs.
+ */
+function addStem(a, ctrl, b, rad) {
+  for (let i = 0; i < 4800; i++) {
+    const t = rand();
+    const m = 1 - t;
+    const th = rnd(0, TAU);
+    // Slight natural taper from thick base to flower receptacle
+    const r = rad * (0.85 + 0.35 * t);
+    const c = [0, 1, 2].map(q => m * m * a[q] + 2 * m * t * ctrl[q] + t * t * b[q]);
+    const ridge = 1.0 + 0.05 * Math.cos(12 * th);
+    const n = [Math.cos(th), 0, Math.sin(th)];
+    const p = [c[0] + n[0] * r * ridge, c[1], c[2] + n[2] * r * ridge];
+
+    const sh = (0.30 + 0.78 * Math.max(0, n[0] * LIGHT[0] + Math.abs(n[2]) * LIGHT[2])) * rnd(0.82, 1.15);
+    const col = mix3(C.leafDark, C.leafMid, 0.35 + 0.45 * (1 - t));
+    put(PTS, p, col.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    if (i % 40 === 0) surfSamples.push(p);
+
+    // Translucent golden-white trichome hairs bristling along the sunflower stem
+    if (i % 16 === 0) {
+      const tangent = norm([
+        2 * m * (ctrl[0] - a[0]) + 2 * t * (b[0] - ctrl[0]),
+        2 * m * (ctrl[1] - a[1]) + 2 * t * (b[1] - ctrl[1]),
+        2 * m * (ctrl[2] - a[2]) + 2 * t * (b[2] - ctrl[2])
+      ]);
+      const hDir = norm([
+        n[0] * 0.85 - tangent[0] * 0.35 + rnd(-0.25, 0.25),
+        n[1] * 0.85 - tangent[1] * 0.35 + rnd(-0.25, 0.25),
+        n[2] * 0.85 - tangent[2] * 0.35 + rnd(-0.25, 0.25)
+      ]).map(x => x * rnd(0.025, 0.058));
+      const seed = rand();
+      put(HAIR, p, [0.52, 0.68, 0.32], hDir, seed, 0);
+      put(HAIR, p, [0.95, 0.94, 0.68], hDir, seed, 1);
+    }
+  }
+}
+
+/**
+ * Constructs the full golden sunflower bouquet arrangement.
+ */
+function buildScene() {
+  const root = [0.05, -2.45, -0.35];
+
+  // 3 lush, multi-layered sunflower blooms at varied heights, depths, and orientations
+  const blooms = [
+    { c: [-0.54,  0.76,  0.04], a: [-0.55,  0.32, 0.77], S: 1.06 },
+    { c: [ 0.50,  0.16,  0.28], a: [ 0.26,  0.08, 0.96], S: 1.14 },
+    { c: [-0.54, -0.78,  0.14], a: [-0.38, -0.40, 0.83], S: 1.08 }
+  ];
+
+  // 1 drooping/maturing seed-heavy sunflower bowing gracefully
+  const wilt = { c: [0.76, -0.78, -0.06], a: [0.24, -0.92, 0.31], S: 0.94 };
+
+  // 2 tightly furled sunflower buds reaching upward
+  const buds = [
+    { c: [ 0.32, 1.18, -0.24], a: [ 0.22, 0.94, 0.25], L: 0.64 },
+    { c: [-0.14, 1.30, -0.40], a: [-0.12, 0.96, 0.25], L: 0.52 }
+  ];
+
+  // Connect all blooms and buds to the base root with sturdy curving stems
+  for (const f of [...blooms, wilt, ...buds]) {
+    const ax = norm(f.a);
+    const back = [
+      f.c[0] - ax[0] * 0.68,
+      f.c[1] - ax[1] * 0.68 - 0.32,
+      f.c[2] - ax[2] * 0.68
+    ];
+    addStem(f.c, back, root, 0.036);
+  }
+
+  // 6 broad, heart-shaped serrated sunflower leaves framing the bouquet
+  addLeaf([ 0.04,  0.66, -0.30], [ 0.22, 0.88, 0.32], 0.30, 0.88);
+  addLeaf([ 0.08, -0.16, -0.28], [-0.14, 0.88, 0.32], 2.65, 0.92);
+  addLeaf([ 0.16, -0.48, -0.34], [ 0.48, 0.72, 0.30], 0.08, 0.95);
+  addLeaf([ 0.08, -1.30, -0.28], [-0.46, 0.64, 0.40], 3.22, 0.86);
+  addLeaf([ 0.52,  0.80, -0.38], [ 0.56, 0.64, 0.22], 0.42, 0.76);
+  addLeaf([-0.12, -1.55, -0.32], [ 0.35, 0.72, 0.36], 0.65, 0.82);
+
+  // Build buds, mature drooping seed-head sunflower, and 3 primary blooms
+  for (const b of buds) addSunflowerBud(b.c, b.a, b.L);
+  addSunflower(wilt.c, wilt.a, wilt.S, { wilt: true });
+  for (const f of blooms) addSunflower(f.c, f.a, f.S);
+
+  // Warm amber-gold gossamer connecting lines weaving softly behind the arrangement
+  const bins = new Map();
+  const bh = 0.022;
+  surfSamples.forEach((p, i) => {
+    const k = Math.floor(p[1] / bh);
+    if (!bins.has(k)) bins.set(k, []);
+    bins.get(k).push(i);
+  });
+
+  let made = 0, guard = 0;
+  while (made < 6200 && guard++ < 220000) {
+    const a = surfSamples[(rand() * surfSamples.length) | 0];
+    const row = bins.get(Math.floor(a[1] / bh) + ((rand() * 3) | 0) - 1);
+    if (!row) continue;
+
+    const b = surfSamples[row[(rand() * row.length) | 0]];
+    const dx = Math.abs(a[0] - b[0]);
+    if (dx < 0.25 || dx > 1.34) continue;
+
+    const z = Math.min(a[2], b[2]) - rnd(0.22, 0.52);
+    const g = rnd(0.32, 0.90);
+    // Warm sunlit amber-gold tint for gossamer background threads
+    const col = [g, g * 0.84, g * 0.54];
+    put(CONN, [a[0], a[1], z], col, [0, 0, 0], rand(), 0);
+    put(CONN, [b[0], b[1], z], col, [0, 0, 0], rand(), 0);
+    made++;
+  }
+}
+
+buildScene();
+
+// Custom GLSL Vertex Shader with multi-frequency sine flow fields and perspective projection
+const VS = `
+attribute vec3 aPos, aCol, aVec;
+attribute vec2 aSF;
+uniform mat3 uR;
+uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair;
+varying vec4 vC;
+
+vec3 flow(vec3 p, float t) {
+  return vec3(
+    sin(p.y * 1.9 + t * 0.55) + 0.6 * sin(p.z * 3.1 + p.x * 1.3 + t * 0.37),
+    sin(p.x * 2.2 + t * 0.47 + 1.7) + 0.6 * sin(p.z * 2.7 - t * 0.41 + p.y * 0.9),
+    sin(p.x * 2.9 + p.y * 1.1 + t * 0.43) + 0.6 * sin(p.y * 2.5 - t * 0.52)
+  );
+}
+
+void main() {
+  float s = aSF.x;
+  float tip = aSF.y;
+  vec3 p = aPos;
+
+  // Multi-layered gentle summer breeze flow
+  p += 0.042 * flow(p, uT);
+  p += 0.011 * flow(p * 3.7 + 4.0, uT * 1.9);
+  p += 0.0032 * vec3(
+    sin(uT * 2.3 + s * 90.0),
+    cos(uT * 2.9 + s * 70.0),
+    sin(uT * 1.7 + s * 50.0)
+  );
+
+  // Swaying trichome filament tips
+  vec3 hv = aVec * uHair * (0.7 + 0.5 * sin(uT * 1.4 + s * 40.0));
+  hv += length(aVec) * 0.4 * vec3(
+    sin(uT * 2.1 + s * 61.0),
+    cos(uT * 1.7 + s * 47.0),
+    sin(uT * 1.3 + s * 29.0)
+  );
+  p += tip * hv;
+
+  // Camera rotation & perspective projection
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x * uF / uAsp, (q.y + 0.22) * uF, (-q.z * 0.15 - uBias) * w, w);
+  gl_PointSize = uPs * 6.0 / w;
+  vC = vec4(aCol, uAlpha * (1.0 - 0.45 * tip));
+}
+`;
+
+// Fragment Shader outputting vertex color and alpha
+const FS = `
+precision mediump float;
+varying vec4 vC;
+void main() {
+  gl_FragColor = vC;
+}
+`;
+
+function compileShader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+// Cache attribute and uniform locations
+const loc = {};
+for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) {
+  loc[n] = gl.getAttribLocation(prog, n);
+}
+const U = {};
+for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair']) {
+  U[n] = gl.getUniformLocation(prog, n);
+}
+
+// Upload vertex arrays to GPU buffers
+function makeBuffer(arr) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+  return { b, n: arr.length / 11 };
+}
+
+const B = {
+  pts: makeBuffer(PTS),
+  hair: makeBuffer(HAIR),
+  conn: makeBuffer(CONN)
+};
+
+function bindBuffer(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b);
+  const STRIDE = 44; // 11 floats * 4 bytes
+  gl.enableVertexAttribArray(loc.aPos);
+  gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, STRIDE, 0);
+  gl.enableVertexAttribArray(loc.aCol);
+  gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, STRIDE, 12);
+  gl.enableVertexAttribArray(loc.aVec);
+  gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, STRIDE, 24);
+  gl.enableVertexAttribArray(loc.aSF);
+  gl.vertexAttribPointer(loc.aSF, 2, gl.FLOAT, false, STRIDE, 36);
+}
+
+// DPR-aware viewport resize handling (capped at 2x)
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth;
+  H = innerHeight;
+  cv.width = W * DPR;
+  cv.height = H * DPR;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize);
+resize();
+
+// Smooth pointer-move parallax camera tilt/orbit
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => {
+  mouse.tx = (e.clientX / W) * 2 - 1;
+  mouse.ty = (e.clientY / H) * 2 - 1;
+});
+
+// Spacebar toggle for pause/resume
+let paused = false, t = 0, last = performance.now();
+addEventListener('keydown', e => {
+  if (e.key === ' ') {
+    paused = !paused;
+    e.preventDefault();
+  }
+});
+
+// Main animation loop
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!paused) t += dt;
+
+  mouse.x += (mouse.tx - mouse.x) * 0.05;
+  mouse.y += (mouse.ty - mouse.y) * 0.05;
+
+  const ay = Math.sin(t * 0.23) * 0.10 + mouse.x * 0.28;
+  const ax = Math.sin(t * 0.17 + 1.0) * 0.04 + mouse.y * 0.16;
+  const cy = Math.cos(ay), sy = Math.sin(ay);
+  const cx = Math.cos(ax), sx = Math.sin(ax);
+  const R = [
+    cy, sx * sy, -cx * sy,
+    0,  cx,       sx,
+    sy, -sx * cy, cx * cy
+  ];
+  const asp = cv.width / cv.height;
+
+  gl.depthMask(true);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t);
+  gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(6 / 2.15, (6 * asp) / 1.95));
+  gl.uniform1f(U.uPs, Math.max(1.6, (Math.min(cv.height, cv.width * 1.2) / 900) * 2.5));
+  gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+
+  // Pass 1: Opaque depth-tested botanical point cloud
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1.0);
+  gl.uniform1f(U.uBias, 0.0);
+  bindBuffer(B.pts);
+  gl.drawArrays(gl.POINTS, 0, B.pts.n);
+
+  // Pass 2: Alpha-blended gossamer depth lines & swaying trichome filaments
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+
+  gl.uniform1f(U.uAlpha, 0.20);
+  bindBuffer(B.conn);
+  gl.drawArrays(gl.LINES, 0, B.conn.n);
+
+  gl.uniform1f(U.uAlpha, 0.72);
+  gl.uniform1f(U.uBias, 0.004);
+  bindBuffer(B.hair);
+  gl.drawArrays(gl.LINES, 0, B.hair.n);
+
+  requestAnimationFrame(frameLoop);
+}
+
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
